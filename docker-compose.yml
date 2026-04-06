@@ -1,0 +1,167 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.dev
+    container_name: golden-empire-yume-api
+    ports:
+      - "${API_PORT:-8000}:8000"
+    volumes:
+      - ./src:/app/src:cached
+      - ./migrations:/app/migrations:cached
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-yume}:${POSTGRES_PASSWORD:-yume_dev_password}@postgres:5432/${POSTGRES_DB:-yume}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: amqp://${RABBITMQ_USER:-yume}:${RABBITMQ_PASSWORD:-yume_rabbit_dev}@rabbitmq:5672//
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - yume-network
+    restart: unless-stopped
+    command: uvicorn src.api.main:app --host 0.0.0.0 --port 8000 --reload
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: golden-empire-yume-postgres
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-yume}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-yume_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-yume}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF-8"
+    volumes:
+      - ${POSTGRES_DATA_DIR:-./local-data/postgres}:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-yume} -d ${POSTGRES_DB:-yume}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - yume-network
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: golden-empire-yume-redis
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - yume-network
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: golden-empire-yume-rabbitmq
+    ports:
+      - "${RABBITMQ_PORT:-5672}:5672"
+      - "${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-yume}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-yume_rabbit_dev}
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    networks:
+      - yume-network
+    restart: unless-stopped
+
+  celery_worker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.dev
+    container_name: golden-empire-yume-celery-worker
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-yume}:${POSTGRES_PASSWORD:-yume_dev_password}@postgres:5432/${POSTGRES_DB:-yume}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: amqp://${RABBITMQ_USER:-yume}:${RABBITMQ_PASSWORD:-yume_rabbit_dev}@rabbitmq:5672//
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+    volumes:
+      - ./src:/app/src:cached
+      - ./migrations:/app/migrations:cached
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - yume-network
+    restart: unless-stopped
+    command: celery -A src.celery_app worker -Q default,ingestion,bet_logs,fraud -c 4 --loglevel=info
+
+  celery_beat:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.dev
+    container_name: golden-empire-yume-celery-beat
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-yume}:${POSTGRES_PASSWORD:-yume_dev_password}@postgres:5432/${POSTGRES_DB:-yume}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: amqp://${RABBITMQ_USER:-yume}:${RABBITMQ_PASSWORD:-yume_rabbit_dev}@rabbitmq:5672//
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+    volumes:
+      - ./src:/app/src:cached
+    depends_on:
+      - redis
+      - rabbitmq
+      - celery_worker
+    networks:
+      - yume-network
+    restart: unless-stopped
+    command: celery -A src.celery_app beat --loglevel=info
+
+  flower:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.dev
+    container_name: golden-empire-yume-flower
+    ports:
+      - "${FLOWER_PORT:-5555}:5555"
+    env_file:
+      - .env
+    environment:
+      CELERY_BROKER_URL: amqp://${RABBITMQ_USER:-yume}:${RABBITMQ_PASSWORD:-yume_rabbit_dev}@rabbitmq:5672//
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      FLOWER_BASIC_AUTH: ${FLOWER_BASIC_AUTH:-}
+      FLOWER_PORT: "5555"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - yume-network
+    restart: unless-stopped
+    command: celery -A src.celery_app flower --port=5555 --loglevel=info
+
+networks:
+  yume-network:
+    driver: bridge
