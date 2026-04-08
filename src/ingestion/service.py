@@ -15,6 +15,7 @@ from src.core.config import settings
 from src.core.exceptions import IngestionException
 from src.core.logging import get_logger
 from src.db.postgres.session import get_session_context, get_session_context_fresh
+from src.ingestion.datetime_parse import parse_triton_datetime
 from src.ingestion.processors.base import BaseProcessor, ProcessingResult
 from src.ingestion.processors.bet_logs import BetLogsProcessor
 from src.ingestion.processors.bonus_orders import BonusOrdersProcessor
@@ -203,7 +204,7 @@ class IngestionService:
                 await session.execute(stmt)
                 await session.commit()
         except Exception as e:
-            logger.error("Failed to update ingestion job status", error=str(e))
+            logger.error("Failed to update ingestion job status: %s", e)
 
     def _build_params(
         self,
@@ -227,12 +228,23 @@ class IngestionService:
         start_time: datetime | None = None,
         end_time: datetime | None = None,
     ) -> ProcessingResult:
+        """Fetch and process one endpoint window.
+
+        When ``ingestion_enabled`` is false, only rolling-window (scheduled)
+        runs are skipped. Calls with both ``start_time`` and ``end_time`` set
+        (historical backfill chunks) still run.
+        """
+        explicit_time_window = start_time is not None and end_time is not None
+        if not settings.ingestion_enabled and not explicit_time_window:
+            logger.info("ingestion disabled, skipping endpoint=%s", endpoint_name)
+            return ProcessingResult(skipped=1, errors=["ingestion_disabled"])
+
         config = ENDPOINT_REGISTRY.get(endpoint_name)
         if not config:
             raise IngestionException(f"Unknown endpoint: {endpoint_name}", code="UNKNOWN_ENDPOINT")
         job_id = f"{endpoint_name}_ingestion"
         if job_id in self._running_jobs:
-            logger.warning("Job already running", job_id=job_id)
+            logger.warning("Job already running job_id=%s", job_id)
             return ProcessingResult(skipped=1)
         self._running_jobs.add(job_id)
         combined = ProcessingResult()
@@ -245,6 +257,16 @@ class IngestionService:
                 page_size=settings.ingestion_batch_size,
                 delay_seconds=delay,
             )
+            if explicit_time_window and endpoint_name == "betlist":
+                tz_name = settings.ingestion_timezone
+                bounded_records: list[dict[str, Any]] = []
+                for record in records:
+                    record_time = parse_triton_datetime(record.get("bet_time"), tz_name)
+                    if record_time is None:
+                        continue
+                    if start_time <= record_time < end_time:
+                        bounded_records.append(record)
+                records = bounded_records
             if not records:
                 await self._update_job_status(job_id, endpoint_name, ProcessingResult(total=0))
                 return ProcessingResult(total=0)
@@ -260,7 +282,7 @@ class IngestionService:
             await self._update_job_status(job_id, endpoint_name, combined)
             return combined
         except Exception as e:
-            logger.exception("ingest_endpoint failed", endpoint=endpoint_name)
+            logger.exception("ingest_endpoint failed endpoint=%s", endpoint_name)
             await self._update_job_status(job_id, endpoint_name, error=str(e))
             raise IngestionException(str(e), code="INGESTION_ERROR", details={"endpoint": endpoint_name}) from e
         finally:

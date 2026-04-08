@@ -33,6 +33,10 @@ app.conf.update(
             "time_limit": 7200,
             "soft_time_limit": 7140,
         },
+        "src.fraud.tasks.scan_all_fraud": {
+            "time_limit": 7200,
+            "soft_time_limit": 7140,
+        },
     },
     task_routes={
         "src.ingestion.tasks.ingest_betlist": {"queue": "bet_logs"},

@@ -21,7 +21,7 @@ def get_scheduler_status() -> dict[str, Any]:
         stats = inspect.stats() or {}
         worker_count = len(stats)
     except Exception as e:
-        logger.debug("Celery inspect unavailable", error=str(e))
+        logger.debug("Celery inspect unavailable: %s", e)
         active = {}
         worker_count = 0
 
@@ -86,7 +86,7 @@ async def trigger_ingestion_jobs(
                 )
             results[job] = out
         except Exception as e:
-            logger.warning("Ingestion job failed", job=job, error=str(e))
+            logger.warning("Ingestion job failed job=%s: %s", job, e)
             results[job] = {"status": "failed", "error": str(e)}
             errors.append(f"{job}: {e}")
 

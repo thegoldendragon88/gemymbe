@@ -328,13 +328,15 @@ class FraudDetectionService:
         start_date: datetime | None = None,
         end_date: datetime | None = None,
         chunk_hours: float = 2.0,
+        use_fresh_session: bool = False,
     ) -> ProcessingResult:
         if self._is_running:
             return ProcessingResult(skipped=1)
 
         self._is_running = True
+        session_ctx = get_session_context_fresh() if use_fresh_session else get_session_context()
         try:
-            async with get_session_context() as session:
+            async with session_ctx as session:
                 if start_date is None:
                     start_date = await session.scalar(select(func.min(BetLog.bet_time)))
                     if start_date is None:

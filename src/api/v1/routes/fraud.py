@@ -23,6 +23,7 @@ from src.fraud.game_exceptions import get_exempt_game_names
 from src.fraud.openai_service import generate_cross_betting_description
 from src.fraud.scheduler import get_fraud_scheduler_status, trigger_fraud_detection_now
 from src.fraud.service import get_fraud_service
+from src.fraud.tasks import scan_all_fraud
 from src.fraud.utils import get_time_range
 from src.models.deposit_order import DepositOrder
 from src.models.detected_bet_log import DetectedBetLog
@@ -1016,7 +1017,6 @@ async def scan_all_records(
     start_date: Annotated[datetime | None, Query()] = None,
     end_date: Annotated[datetime | None, Query()] = None,
     chunk_hours: Annotated[float, Query(ge=0.5, le=24.0)] = 2.0,
-    background_tasks: BackgroundTasks = None,
     run_async: Annotated[bool, Query()] = True,
 ):
     service = get_fraud_service()
@@ -1024,11 +1024,20 @@ async def scan_all_records(
         raise HTTPException(status_code=409, detail="A fraud detection job is already running.")
 
     try:
-        if run_async and background_tasks:
-            background_tasks.add_task(_run_scan_task, service, start_date, end_date, chunk_hours)
+        if run_async:
+            task = scan_all_fraud.apply_async(
+                kwargs={
+                    "start_date": start_date.isoformat() if start_date else None,
+                    "end_date": end_date.isoformat() if end_date else None,
+                    "chunk_hours": chunk_hours,
+                },
+                queue="fraud",
+            )
             return {
-                "status": "started",
-                "message": "Fraud scan started in background",
+                "status": "queued",
+                "message": "Fraud scan dispatched to Celery worker",
+                "task_id": task.id,
+                "track_url": f"/api/v1/fraud/scan/status/{task.id}",
                 "params": {
                     "start_date": start_date.isoformat() if start_date else None,
                     "end_date": end_date.isoformat() if end_date else None,
@@ -1044,6 +1053,33 @@ async def scan_all_records(
 
 
 # =============================================================================
+# 11b. GET /scan/status/{task_id}
+# =============================================================================
+
+
+@router.get("/scan/status/{task_id}", response_model=dict)
+async def get_scan_task_status(
+    _api_key: Annotated[str, Depends(verify_api_key)],
+    task_id: str,
+):
+    from celery.result import AsyncResult
+    from src.celery_app import app as celery_app
+
+    result = AsyncResult(task_id, app=celery_app)
+    response: dict = {
+        "task_id": task_id,
+        "status": result.status,
+    }
+    if result.successful():
+        response["result"] = result.result
+    elif result.failed():
+        response["error"] = str(result.result)
+    elif result.status == "STARTED":
+        response["info"] = result.info
+    return response
+
+
+# =============================================================================
 # 12. POST /scan/days
 # =============================================================================
 
@@ -1052,7 +1088,6 @@ async def scan_all_records(
 async def scan_last_n_days(
     _api_key: Annotated[str, Depends(verify_api_key)],
     days: Annotated[int, Query(ge=1, le=365)],
-    background_tasks: BackgroundTasks = None,
     run_async: Annotated[bool, Query()] = True,
 ):
     end_date = datetime.now(timezone.utc)
@@ -1062,7 +1097,6 @@ async def scan_last_n_days(
         start_date=start_date,
         end_date=end_date,
         chunk_hours=2.0,
-        background_tasks=background_tasks,
         run_async=run_async,
     )
 

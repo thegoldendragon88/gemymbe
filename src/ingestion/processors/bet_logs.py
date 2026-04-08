@@ -1,7 +1,6 @@
-from datetime import datetime
-from decimal import Decimal
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -36,6 +35,8 @@ class BetLogsProcessor(BaseProcessor[BetLog]):
             result.errors = errors
             return result
         try:
+            transaction_ids = [int(row["transaction_id"]) for row in rows]
+            existing_ids = await self.get_existing_ids_from_transaction_ids(transaction_ids)
             stmt = insert(BetLog).values(rows)
             stmt = stmt.on_conflict_do_update(
                 index_elements=["transaction_id"],
@@ -57,7 +58,8 @@ class BetLogsProcessor(BaseProcessor[BetLog]):
             )
             await self.session.execute(stmt)
             await self.session.commit()
-            result.inserted = len(rows)
+            result.inserted = len(rows) - len(existing_ids)
+            result.skipped = len(existing_ids)
         except Exception as e:
             await self.session.rollback()
             logger.exception("bet_logs batch failed")
@@ -102,4 +104,23 @@ class BetLogsProcessor(BaseProcessor[BetLog]):
         return BetLog(**self._transform_to_dict(record))
 
     async def get_existing_ids(self, records: list[dict[str, Any]]) -> set[Any]:
-        return set()
+        tx_ids: list[int] = []
+        for record in records:
+            tx_id = record.get("transaction_id")
+            if tx_id is None:
+                continue
+            try:
+                tx_ids.append(int(tx_id))
+            except (TypeError, ValueError):
+                continue
+        if not tx_ids:
+            return set()
+        return await self.get_existing_ids_from_transaction_ids(tx_ids)
+
+    async def get_existing_ids_from_transaction_ids(self, tx_ids: list[int]) -> set[Any]:
+        if not tx_ids:
+            return set()
+        result = await self.session.execute(
+            select(BetLog.transaction_id).where(BetLog.transaction_id.in_(tx_ids))
+        )
+        return set(result.scalars().all())
