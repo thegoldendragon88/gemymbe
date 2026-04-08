@@ -18,6 +18,8 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    # Idempotent: initial revision uses Base.metadata.create_all(), which already
+    # creates these ORM tables on fresh databases.
     # -- detected_betlogs --
     op.create_table(
         "detected_betlogs",
@@ -44,17 +46,78 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
         sa.UniqueConstraint("detection_id", name="uq_detected_betlogs_detection_id"),
         schema="core",
+        if_not_exists=True,
     )
-    op.create_index("ix_detected_betlogs_detection_id", "detected_betlogs", ["detection_id"], schema="core")
-    op.create_index("ix_detected_betlogs_detected_at", "detected_betlogs", ["detected_at"], schema="core")
-    op.create_index("ix_detected_betlogs_player_1", "detected_betlogs", ["player_1"], schema="core")
-    op.create_index("ix_detected_betlogs_player_2", "detected_betlogs", ["player_2"], schema="core")
-    op.create_index("ix_detected_betlogs_bet_time", "detected_betlogs", ["bet_time"], schema="core")
-    op.create_index("ix_detected_betlogs_game_provider", "detected_betlogs", ["game_provider"], schema="core")
-    op.create_index("ix_detected_betlogs_game_category", "detected_betlogs", ["game_category"], schema="core")
-    op.create_index("ix_detected_betlogs_players", "detected_betlogs", ["player_1", "player_2"], schema="core")
-    op.create_index("ix_detected_betlogs_bet_time_id", "detected_betlogs", ["bet_time", "id"], schema="core")
-    op.create_index("ix_detected_betlogs_detected_at_id", "detected_betlogs", ["detected_at", "id"], schema="core")
+    op.create_index(
+        "ix_detected_betlogs_detection_id",
+        "detected_betlogs",
+        ["detection_id"],
+        schema="core",
+        if_not_exists=True,
+    )
+    op.create_index(
+        "ix_detected_betlogs_detected_at",
+        "detected_betlogs",
+        ["detected_at"],
+        schema="core",
+        if_not_exists=True,
+    )
+    op.create_index(
+        "ix_detected_betlogs_player_1",
+        "detected_betlogs",
+        ["player_1"],
+        schema="core",
+        if_not_exists=True,
+    )
+    op.create_index(
+        "ix_detected_betlogs_player_2",
+        "detected_betlogs",
+        ["player_2"],
+        schema="core",
+        if_not_exists=True,
+    )
+    op.create_index(
+        "ix_detected_betlogs_bet_time",
+        "detected_betlogs",
+        ["bet_time"],
+        schema="core",
+        if_not_exists=True,
+    )
+    op.create_index(
+        "ix_detected_betlogs_game_provider",
+        "detected_betlogs",
+        ["game_provider"],
+        schema="core",
+        if_not_exists=True,
+    )
+    op.create_index(
+        "ix_detected_betlogs_game_category",
+        "detected_betlogs",
+        ["game_category"],
+        schema="core",
+        if_not_exists=True,
+    )
+    op.create_index(
+        "ix_detected_betlogs_players",
+        "detected_betlogs",
+        ["player_1", "player_2"],
+        schema="core",
+        if_not_exists=True,
+    )
+    op.create_index(
+        "ix_detected_betlogs_bet_time_id",
+        "detected_betlogs",
+        ["bet_time", "id"],
+        schema="core",
+        if_not_exists=True,
+    )
+    op.create_index(
+        "ix_detected_betlogs_detected_at_id",
+        "detected_betlogs",
+        ["detected_at", "id"],
+        schema="core",
+        if_not_exists=True,
+    )
 
     # -- detected_players --
     op.create_table(
@@ -81,14 +144,57 @@ def upgrade() -> None:
         sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
         sa.UniqueConstraint("player_account", name="uq_detected_players_player_account"),
         schema="core",
+        if_not_exists=True,
     )
-    op.create_index("ix_detected_players_player_account", "detected_players", ["player_account"], schema="core")
-    op.create_index("ix_detected_players_detection_level", "detected_players", ["detection_level"], schema="core")
-    op.create_index("ix_detected_players_detection_level_label", "detected_players", ["detection_level_label"], schema="core")
-    op.create_index("ix_detected_players_risk_level", "detected_players", ["risk_level"], schema="core")
-    op.create_index("ix_detected_players_is_blacklisted", "detected_players", ["is_blacklisted"], schema="core")
-    op.create_index("ix_detected_players_level_risk", "detected_players", ["detection_level", "risk_level"], schema="core")
-    op.create_index("ix_detected_players_classified_at_id", "detected_players", ["classified_at", "id"], schema="core")
+    op.create_index(
+        "ix_detected_players_player_account",
+        "detected_players",
+        ["player_account"],
+        schema="core",
+        if_not_exists=True,
+    )
+    op.create_index(
+        "ix_detected_players_detection_level",
+        "detected_players",
+        ["detection_level"],
+        schema="core",
+        if_not_exists=True,
+    )
+    op.create_index(
+        "ix_detected_players_detection_level_label",
+        "detected_players",
+        ["detection_level_label"],
+        schema="core",
+        if_not_exists=True,
+    )
+    op.create_index(
+        "ix_detected_players_risk_level",
+        "detected_players",
+        ["risk_level"],
+        schema="core",
+        if_not_exists=True,
+    )
+    op.create_index(
+        "ix_detected_players_is_blacklisted",
+        "detected_players",
+        ["is_blacklisted"],
+        schema="core",
+        if_not_exists=True,
+    )
+    op.create_index(
+        "ix_detected_players_level_risk",
+        "detected_players",
+        ["detection_level", "risk_level"],
+        schema="core",
+        if_not_exists=True,
+    )
+    op.create_index(
+        "ix_detected_players_classified_at_id",
+        "detected_players",
+        ["classified_at", "id"],
+        schema="core",
+        if_not_exists=True,
+    )
 
     # -- game_exceptions --
     op.create_table(
@@ -98,11 +204,18 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
         sa.UniqueConstraint("game_name", name="uq_game_exceptions_game_name"),
         schema="core",
+        if_not_exists=True,
     )
-    op.create_index("ix_game_exceptions_game_name", "game_exceptions", ["game_name"], schema="core")
+    op.create_index(
+        "ix_game_exceptions_game_name",
+        "game_exceptions",
+        ["game_name"],
+        schema="core",
+        if_not_exists=True,
+    )
 
 
 def downgrade() -> None:
-    op.drop_table("game_exceptions", schema="core")
-    op.drop_table("detected_players", schema="core")
-    op.drop_table("detected_betlogs", schema="core")
+    op.drop_table("game_exceptions", schema="core", if_exists=True)
+    op.drop_table("detected_players", schema="core", if_exists=True)
+    op.drop_table("detected_betlogs", schema="core", if_exists=True)
