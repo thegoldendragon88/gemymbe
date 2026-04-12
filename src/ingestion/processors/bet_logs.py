@@ -1,3 +1,4 @@
+import json
 from typing import Any
 
 from sqlalchemy import select
@@ -12,6 +13,42 @@ from src.ingestion.processors.base import BaseProcessor, ProcessingResult
 from src.models.bet_log import BetLog
 
 logger = get_logger(__name__)
+
+# Triton / partner payloads may use different keys for the round id fraud uses as match_id.
+_MATCH_ID_KEYS = (
+    "match_id",
+    "round_id",
+    "game_round_id",
+    "roundId",
+    "gameRoundId",
+    "game_round",
+    "table_id",
+    "tableId",
+)
+
+
+def _resolve_match_id(record: dict[str, Any]) -> str | None:
+    for key in _MATCH_ID_KEYS:
+        raw = record.get(key)
+        if raw is None:
+            continue
+        s = str(raw).strip()
+        if s:
+            return s
+    details = record.get("details")
+    if isinstance(details, str):
+        text = details.strip()
+        if text.startswith("{"):
+            try:
+                payload = json.loads(text)
+            except json.JSONDecodeError:
+                return None
+            if isinstance(payload, dict):
+                for key in _MATCH_ID_KEYS:
+                    v = payload.get(key)
+                    if v is not None and str(v).strip():
+                        return str(v).strip()
+    return None
 
 
 class BetLogsProcessor(BaseProcessor[BetLog]):
@@ -73,7 +110,7 @@ class BetLogsProcessor(BaseProcessor[BetLog]):
         return record.get("game_result") or record.get("game-result") or ""
 
     def _transform_to_dict(self, record: dict[str, Any]) -> dict[str, Any]:
-        match_id = record.get("match_id")
+        match_id = _resolve_match_id(record)
         if match_id == "":
             match_id = None
         bet_time = parse_triton_datetime(record.get("bet_time"), self._tz)

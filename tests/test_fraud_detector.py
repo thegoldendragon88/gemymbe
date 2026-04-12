@@ -89,6 +89,23 @@ class TestFraudDetectorPairedBets:
         ]
         assert detector.find_paired_bets(records) == []
 
+    def test_pairs_same_second_different_subsecond(self, detector: FraudDetector):
+        """Triton often gives distinct subsecond timestamps for the same round."""
+        records = [
+            _make_record(
+                "alice",
+                result="win",
+                bet_time="2026-04-01T12:00:00.100000",
+            ),
+            _make_record(
+                "bob",
+                result="lost",
+                bet_time="2026-04-01T12:00:00.900000",
+            ),
+        ]
+        detected = detector.find_paired_bets(records)
+        assert len(detected) == 1
+
     def test_egame_excluded(self, detector: FraudDetector):
         records = [
             _make_record("alice", result="win", game_category="egame"),

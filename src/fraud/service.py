@@ -102,7 +102,13 @@ class FraudDetectionService:
             if last_run:
                 start_time = last_run - timedelta(minutes=1)
             else:
-                start_time = datetime.now(timezone.utc) - timedelta(minutes=lookback_minutes)
+                initial = self.settings.fraud_detection_initial_lookback_minutes
+                window = max(lookback_minutes, initial)
+                start_time = datetime.now(timezone.utc) - timedelta(minutes=window)
+                logger.info(
+                    "No fraud:last_successful_run in Redis; using initial window minutes=%s",
+                    window,
+                )
 
             end_time = datetime.now(timezone.utc)
 
@@ -466,6 +472,9 @@ class FraudDetectionService:
             "fraud_detection_enabled": self.settings.fraud_detection_enabled,
             "fraud_detection_interval": self.settings.fraud_detection_interval,
             "fraud_detection_lookback_minutes": self.settings.fraud_detection_lookback_minutes,
+            "fraud_detection_initial_lookback_minutes": (
+                self.settings.fraud_detection_initial_lookback_minutes
+            ),
             "fraud_detection_batch_size": self.settings.fraud_detection_batch_size,
         }
 

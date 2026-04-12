@@ -34,6 +34,7 @@ def get_fraud_scheduler_status() -> dict[str, Any]:
         "fraud_detection_enabled": settings.fraud_detection_enabled,
         "interval_seconds": settings.fraud_detection_interval,
         "lookback_minutes": settings.fraud_detection_lookback_minutes,
+        "initial_lookback_minutes": settings.fraud_detection_initial_lookback_minutes,
         "celery_workers": worker_count,
         "celery_active_tasks": sum(len(tasks) for tasks in active.values()),
     }

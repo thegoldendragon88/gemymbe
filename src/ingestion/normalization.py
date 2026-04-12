@@ -17,6 +17,9 @@ def normalize_game_result(raw: str | None) -> str:
         return "lost"
     if s in ("tie", "draw", "push"):
         return "tie"
+    # Some feeds use numeric or English loss variants
+    if s in ("loss", "defeat"):
+        return "lost"
     return s
 
 

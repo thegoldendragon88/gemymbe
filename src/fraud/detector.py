@@ -15,6 +15,9 @@ logger = get_logger(__name__)
 
 
 class FraudDetector:
+    # Join on second-truncated bet_time and rounded stake so Triton/ingestion parity
+    # matches ByteHouse-style rows (per-second timestamps, 2dp stakes). Exact equality
+    # often misses pairs when each leg has different subsecond bet_time or float noise.
     FRAUD_QUERY = """
     SELECT
         bl1.player_account as player_1,
@@ -33,13 +36,14 @@ class FraudDetector:
     FROM bet_logs bl1
     INNER JOIN bet_logs bl2 ON (
         bl2.game_category != 'egame'
-        AND bl2.bet_time = bl1.bet_time
+        AND date_trunc('second', bl1.bet_time) = date_trunc('second', bl2.bet_time)
         AND bl2.game_name = bl1.game_name
         AND (
             bl2.bet_id = bl1.bet_id
             OR (bl2.match_id IS NOT NULL AND bl2.match_id = bl1.match_id)
         )
-        AND bl2.stake_amount = bl1.stake_amount
+        AND round(cast(bl1.stake_amount AS DECIMAL(18, 4)), 2)
+            = round(cast(bl2.stake_amount AS DECIMAL(18, 4)), 2)
         AND bl2.player_account != bl1.player_account
         AND bl1.player_account < bl2.player_account
         AND (
@@ -65,6 +69,8 @@ class FraudDetector:
 
         try:
             df = pd.DataFrame(records)
+            if "bet_time" in df.columns:
+                df["bet_time"] = pd.to_datetime(df["bet_time"], utc=True)
 
             required_cols = [
                 "player_account", "bet_time", "game_provider", "game_category",

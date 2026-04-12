@@ -73,6 +73,14 @@ class Settings(BaseSettings):
     fraud_detection_enabled: bool = Field(default=True)
     fraud_detection_interval: int = Field(default=60, description="Seconds between scheduled runs")
     fraud_detection_lookback_minutes: int = Field(default=1)
+    fraud_detection_initial_lookback_minutes: int = Field(
+        default=1440,
+        description=(
+            "When Redis has no fraud:last_successful_run, scan this many minutes "
+            "back (not just lookback_minutes) so existing bet_logs are not skipped "
+            "after deploy"
+        ),
+    )
     fraud_detection_batch_size: int = Field(default=10000)
     fraud_alert_threshold: float = Field(default=0.8)
     fraud_high_risk_threshold: float = Field(default=0.95)
