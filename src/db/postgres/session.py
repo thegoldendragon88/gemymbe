@@ -1,9 +1,10 @@
 """Async SQLAlchemy engine and session factory."""
 
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 
-from sqlalchemy import text
+from sqlalchemy import create_engine as sa_create_engine, text
+from sqlalchemy.orm import sessionmaker
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -111,3 +112,42 @@ async def init_db() -> None:
 async def close_db() -> None:
     await async_engine.dispose()
     logger.info("Database connection pool closed")
+
+
+# -----------------------------------------------------------------------------
+# Sync engine and session (Celery workers, DuckDB rollup upserts)
+# -----------------------------------------------------------------------------
+
+
+def create_sync_engine():
+    return sa_create_engine(
+        settings.sync_database_url,
+        pool_size=2,
+        max_overflow=5,
+        pool_pre_ping=True,
+        pool_recycle=1800,
+    )
+
+
+sync_engine = create_sync_engine()
+
+SyncSessionLocal = sessionmaker(
+    bind=sync_engine,
+    autocommit=False,
+    autoflush=False,
+    expire_on_commit=False,
+)
+
+
+@contextmanager
+def get_sync_session_context():
+    """Synchronous session for Celery / sync code. Do not use in FastAPI routes."""
+    session = SyncSessionLocal()
+    try:
+        yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()

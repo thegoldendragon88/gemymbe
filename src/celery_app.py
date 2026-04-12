@@ -3,6 +3,7 @@
 import asyncio
 
 from celery import Celery
+from celery.schedules import crontab
 from celery.signals import worker_process_init
 
 from src.core.config import get_settings
@@ -43,6 +44,7 @@ app.conf.update(
         "src.ingestion.tasks.backfill_ingestion": {"queue": "ingestion"},
         "src.ingestion.tasks.*": {"queue": "ingestion"},
         "src.fraud.tasks.*": {"queue": "fraud"},
+        "src.analytics.tasks.*": {"queue": "ingestion"},
     },
     task_default_queue="default",
     beat_schedule={
@@ -116,12 +118,33 @@ app.conf.update(
             "schedule": float(settings.fraud_detection_interval),
             "options": {"queue": "fraud"},
         },
+        "compute-metrics-hourly": {
+            "task": "src.analytics.tasks.compute_metrics_hourly",
+            "schedule": 300.0,
+            "options": {"queue": "ingestion"},
+        },
+        "compute-bet-log-5min-rollup": {
+            "task": "src.analytics.tasks.compute_bet_log_5min_rollup",
+            "schedule": crontab(minute="*/5"),
+            "options": {"queue": "ingestion", "priority": 8},
+        },
+        "compute-top-snapshots": {
+            "task": "src.analytics.tasks.compute_top_snapshots",
+            "schedule": 90.0,
+            "options": {"queue": "ingestion"},
+        },
+        "compute-market-saturation-daily": {
+            "task": "src.analytics.tasks.compute_market_saturation_daily",
+            "schedule": crontab(hour=0, minute=10),
+            "options": {"queue": "ingestion"},
+        },
     },
 )
 
 
 # Register task modules after `app` exists (avoids circular import).
 import src.ingestion.tasks  # noqa: E402, F401
+import src.analytics.tasks  # noqa: E402, F401
 import src.fraud.tasks  # noqa: E402, F401
 
 

@@ -95,6 +95,14 @@ class Settings(BaseSettings):
     cache_ttl_short: int = Field(default=30)
     cache_ttl_medium: int = Field(default=300)
     cache_ttl_long: int = Field(default=3600)
+    metrics_history_cache_ttl: int = Field(
+        default=3600,
+        description="Redis TTL for metrics-history / radar-chart (rolling ranges)",
+    )
+    metrics_history_cache_ttl_static: int = Field(
+        default=86400,
+        description="Redis TTL for static ranges (yesterday, last_week, last_month)",
+    )
 
     # Bridge API (clients calling yume)
     yume_api_keys: str = Field(

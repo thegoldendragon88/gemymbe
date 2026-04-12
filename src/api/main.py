@@ -9,6 +9,7 @@ from src.api.v1.router import api_router
 from src.core.config import settings
 from src.core.logging import get_logger, setup_logging
 from src.db.postgres.session import close_db, init_db
+from src.db.redis.client import close_redis, init_redis
 
 setup_logging()
 logger = get_logger(__name__)
@@ -23,11 +24,19 @@ async def lifespan(_app: FastAPI):
     )
     try:
         await init_db()
+        try:
+            await init_redis()
+        except Exception:
+            logger.warning("Redis unavailable; analytics caching disabled until Redis is up")
     except Exception:
         logger.exception("Failed to initialize application")
         raise
     yield
     logger.info("Shutting down %s", settings.app_name)
+    try:
+        await close_redis()
+    except Exception:
+        pass
     await close_db()
 
 
