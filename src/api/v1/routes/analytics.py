@@ -13,7 +13,13 @@ from sqlalchemy import and_, case, cast, func, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.analytics.manila_calendar import manila_days_in_half_open_utc_range
+from src.analytics.manila_calendar import (
+    manila_days_in_half_open_utc_range,
+)
+from src.analytics.upstream_operation_stats import (
+    OperationStatsDailySnapshot,
+    UpstreamOperationStatsClient,
+)
 from src.analytics.tasks import (
     compute_bet_log_5min_rollup,
     compute_market_saturation_daily,
@@ -25,7 +31,10 @@ from src.core.config import settings
 from src.core.logging import get_logger
 from src.db.postgres.session import get_async_session
 from src.db.redis.cache import cache_delete_pattern, cache_get, cache_set
+from src.models.bet_log import BetLog
+from src.models.bonus_order import BonusOrder
 from src.models.deposit_order import DepositOrder
+from src.models.last_active_player import LastActivePlayer
 from src.models.market_saturation_daily import MarketSaturationDaily
 from src.models.metrics_history_hourly import MetricsHistoryHourly
 from src.models.top_games_snapshot import TopGamesSnapshot
@@ -44,6 +53,12 @@ from src.schemas.analytics import (
     DEFAULT_ANALYTICS_TIME_RANGE,
     DepositWithdrawalTimeSeriesPoint,
     DepositWithdrawalTimeSeriesResponse,
+    FinancialStatementResponse,
+    FinancialStatementSection,
+    FunnelResponse,
+    FunnelStage,
+    KPIMetric,
+    KPIsResponse,
     MarketSaturationCity,
     MarketSaturationResponse,
     MetricsHistoryEntry,
@@ -72,6 +87,7 @@ from src.schemas.detected_bet_log import TimePeriod, TimeRangePreset
 _log = get_logger(__name__)
 
 router = APIRouter(prefix="/analytics", tags=["Analytics"])
+_upstream_opstats = UpstreamOperationStatsClient()
 
 MANILA_TZ = ZoneInfo("Asia/Manila")
 
@@ -85,6 +101,266 @@ PRESET_TO_PERIOD = {
     TimeRangePreset.THIS_MONTH: "this_month",
     TimeRangePreset.LAST_MONTH: "last_month",
 }
+
+
+def _to_decimal(value: Decimal | int | float | str | None) -> Decimal:
+    if value is None:
+        return Decimal("0")
+    if isinstance(value, Decimal):
+        return value
+    try:
+        return Decimal(str(value))
+    except Exception:
+        return Decimal("0")
+
+
+def _to_int(value: int | float | str | None) -> int:
+    try:
+        return int(value or 0)
+    except Exception:
+        return 0
+
+
+def _row_to_kpi_metrics(
+    *,
+    ggr: Decimal,
+    deposit_total: Decimal,
+    withdrawal_total: Decimal,
+    bonus_total: Decimal,
+    active_player_count: int,
+    new_player_count: int,
+    valid_turnover: Decimal,
+    payout_total: Decimal,
+    bet_count: int,
+    online_player_count: int,
+    deposit_count: int = 0,
+    withdrawal_count: int = 0,
+) -> dict[str, KPIMetric]:
+    return {
+        "gross_gaming_revenue": KPIMetric(value=float(ggr), label="GGR", format="currency"),
+        "total_deposit": KPIMetric(
+            value=float(deposit_total),
+            label="Total Deposit",
+            format="currency",
+        ),
+        "total_withdrawal": KPIMetric(
+            value=float(withdrawal_total),
+            label="Total Withdrawal",
+            format="currency",
+        ),
+        "total_bonus": KPIMetric(value=float(bonus_total), label="Total Bonus", format="currency"),
+        "active_players": KPIMetric(value=active_player_count, label="Active Players", format="number"),
+        "new_players": KPIMetric(value=new_player_count, label="New Players", format="number"),
+        "valid_turnover": KPIMetric(
+            value=float(valid_turnover),
+            label="Valid Turnover",
+            format="currency",
+        ),
+        "total_payout_amount": KPIMetric(
+            value=float(payout_total),
+            label="Total Payout Amount",
+            format="currency",
+        ),
+        "betting_transaction_count": KPIMetric(
+            value=bet_count,
+            label="Betting Transaction Count",
+            format="number",
+        ),
+        "online_players": KPIMetric(value=online_player_count, label="Online Players", format="number"),
+        "deposit_count": KPIMetric(value=deposit_count, label="Deposit Count", format="number"),
+        "withdrawal_count": KPIMetric(
+            value=withdrawal_count,
+            label="Withdrawal Count",
+            format="number",
+        ),
+    }
+
+
+async def _fetch_raw_daily_maps(
+    session: AsyncSession,
+    start_utc: datetime,
+    end_utc: datetime,
+) -> dict[str, dict[str, Decimal | int]]:
+    days = manila_days_in_half_open_utc_range(start_utc, end_utc)
+    if not days:
+        return {}
+
+    dep_stmt = (
+        select(
+            func.date(DepositOrder.source_created_at).label("day"),
+            func.coalesce(func.sum(DepositOrder.amount), 0).label("deposit_amount"),
+            func.count().label("deposit_count"),
+            func.count(func.distinct(DepositOrder.player_account)).label("deposit_players"),
+        )
+        .where(
+            DepositOrder.source_created_at >= start_utc,
+            DepositOrder.source_created_at < end_utc,
+            DepositOrder.source_created_at.isnot(None),
+            DepositOrder.order_stats == "success",
+        )
+        .group_by(func.date(DepositOrder.source_created_at))
+    )
+    wd_stmt = (
+        select(
+            func.date(WithdrawOrder.source_created_at).label("day"),
+            func.coalesce(func.sum(WithdrawOrder.amount), 0).label("withdrawal_amount"),
+            func.count().label("withdrawal_count"),
+            func.count(func.distinct(WithdrawOrder.player_account)).label("withdrawal_players"),
+        )
+        .where(
+            WithdrawOrder.source_created_at >= start_utc,
+            WithdrawOrder.source_created_at < end_utc,
+            WithdrawOrder.source_created_at.isnot(None),
+            WithdrawOrder.order_stats == "success",
+        )
+        .group_by(func.date(WithdrawOrder.source_created_at))
+    )
+    bonus_stmt = (
+        select(
+            func.date(BonusOrder.source_created_at).label("day"),
+            func.coalesce(func.sum(BonusOrder.amount), 0).label("bonus_amount"),
+            func.count().label("bonus_count"),
+        )
+        .where(
+            BonusOrder.source_created_at >= start_utc,
+            BonusOrder.source_created_at < end_utc,
+            BonusOrder.source_created_at.isnot(None),
+            BonusOrder.order_stats == "success",
+        )
+        .group_by(func.date(BonusOrder.source_created_at))
+    )
+    bet_stmt = (
+        select(
+            func.date(BetLog.confirmed_at).label("day"),
+            func.coalesce(func.sum(BetLog.stake_amount), 0).label("turnover"),
+            func.coalesce(func.sum(BetLog.payout_amount), 0).label("payout"),
+            func.count().label("bet_count"),
+            func.count(func.distinct(BetLog.player_account)).label("active_players"),
+        )
+        .where(
+            BetLog.confirmed_at >= start_utc,
+            BetLog.confirmed_at < end_utc,
+        )
+        .group_by(func.date(BetLog.confirmed_at))
+    )
+    repeat_dep_stmt = (
+        select(
+            func.date(DepositOrder.source_created_at).label("day"),
+            DepositOrder.player_account.label("player_account"),
+            func.count().label("daily_deposit_count"),
+        )
+        .where(
+            DepositOrder.source_created_at >= start_utc,
+            DepositOrder.source_created_at < end_utc,
+            DepositOrder.source_created_at.isnot(None),
+            DepositOrder.order_stats == "success",
+        )
+        .group_by(func.date(DepositOrder.source_created_at), DepositOrder.player_account)
+        .having(func.count() >= 2)
+    )
+    active_stmt = (
+        select(
+            func.date(LastActivePlayer.last_active_at).label("day"),
+            func.count(func.distinct(LastActivePlayer.player_id)).label("online_count"),
+        )
+        .where(
+            LastActivePlayer.last_active_at >= start_utc,
+            LastActivePlayer.last_active_at < end_utc,
+        )
+        .group_by(func.date(LastActivePlayer.last_active_at))
+    )
+
+    dep_rows = (await session.execute(dep_stmt)).all()
+    wd_rows = (await session.execute(wd_stmt)).all()
+    bonus_rows = (await session.execute(bonus_stmt)).all()
+    bet_rows = (await session.execute(bet_stmt)).all()
+    repeat_rows = (await session.execute(repeat_dep_stmt)).all()
+    active_rows = (await session.execute(active_stmt)).all()
+
+    by_day: dict[str, dict[str, Decimal | int]] = {day: {} for day in days}
+    for row in dep_rows:
+        day = row.day.strftime("%Y-%m-%d")
+        by_day.setdefault(day, {})
+        by_day[day]["deposit_amount"] = _to_decimal(row.deposit_amount)
+        by_day[day]["deposit_count"] = _to_int(row.deposit_count)
+        by_day[day]["deposit_players"] = _to_int(row.deposit_players)
+        by_day[day]["first_deposit_users"] = _to_int(row.deposit_players)
+    for row in wd_rows:
+        day = row.day.strftime("%Y-%m-%d")
+        by_day.setdefault(day, {})
+        by_day[day]["withdrawal_amount"] = _to_decimal(row.withdrawal_amount)
+        by_day[day]["withdrawal_count"] = _to_int(row.withdrawal_count)
+        by_day[day]["withdrawal_players"] = _to_int(row.withdrawal_players)
+    for row in bonus_rows:
+        day = row.day.strftime("%Y-%m-%d")
+        by_day.setdefault(day, {})
+        by_day[day]["bonus_amount"] = _to_decimal(row.bonus_amount)
+        by_day[day]["bonus_count"] = _to_int(row.bonus_count)
+    for row in bet_rows:
+        day = row.day.strftime("%Y-%m-%d")
+        by_day.setdefault(day, {})
+        by_day[day]["turnover"] = _to_decimal(row.turnover)
+        by_day[day]["payout"] = _to_decimal(row.payout)
+        by_day[day]["bet_count"] = _to_int(row.bet_count)
+        by_day[day]["active_players"] = _to_int(row.active_players)
+    repeat_users: dict[str, int] = {}
+    for row in repeat_rows:
+        day = row.day.strftime("%Y-%m-%d")
+        repeat_users[day] = repeat_users.get(day, 0) + 1
+    for day, repeat_count in repeat_users.items():
+        by_day.setdefault(day, {})
+        by_day[day]["repeat_deposit_users"] = repeat_count
+    for row in active_rows:
+        day = row.day.strftime("%Y-%m-%d")
+        by_day.setdefault(day, {})
+        by_day[day]["online_count"] = _to_int(row.online_count)
+    return by_day
+
+
+async def _fetch_operation_stats_daily(
+    session: AsyncSession,
+    start_utc: datetime,
+    end_utc: datetime,
+    currency: str | None = None,
+) -> list[OperationStatsDailySnapshot]:
+    days = manila_days_in_half_open_utc_range(start_utc, end_utc)
+    if not days:
+        return []
+
+    upstream_rows = await _upstream_opstats.fetch_daily_summaries(days, currency=currency)
+    raw_by_day = await _fetch_raw_daily_maps(session, start_utc, end_utc)
+    merged: list[OperationStatsDailySnapshot] = []
+    running_monthly: dict[str, Decimal] = {}
+
+    for day in days:
+        item = upstream_rows.get(day) or OperationStatsDailySnapshot(day=day)
+        raw = raw_by_day.get(day, {})
+
+        item.deposit = item.deposit or _to_decimal(raw.get("deposit_amount"))
+        item.withdraw = item.withdraw or _to_decimal(raw.get("withdrawal_amount"))
+        item.bonus = item.bonus or _to_decimal(raw.get("bonus_amount"))
+        item.bet_count = item.bet_count or _to_int(raw.get("bet_count"))
+        item.turnover = item.turnover or _to_decimal(raw.get("turnover"))
+        item.payout = item.payout or _to_decimal(raw.get("payout"))
+        item.deposit_count = item.deposit_count or _to_int(raw.get("deposit_count"))
+        item.withdrawal_count = item.withdrawal_count or _to_int(raw.get("withdrawal_count"))
+        item.bonus_count = item.bonus_count or _to_int(raw.get("bonus_count"))
+        item.deposit_players = item.deposit_players or _to_int(raw.get("deposit_players"))
+        item.withdrawal_players = item.withdrawal_players or _to_int(raw.get("withdrawal_players"))
+        item.first_deposit_users = item.first_deposit_users or _to_int(raw.get("first_deposit_users"))
+        item.repeat_deposit_users = item.repeat_deposit_users or _to_int(raw.get("repeat_deposit_users"))
+        item.active = item.active or _to_int(raw.get("active_players"))
+        item.online = item.online or _to_int(raw.get("online_count"))
+        if item.payout == 0 and item.turnover != 0:
+            item.payout = item.turnover - item.winloss
+        if item.ngr == 0 and item.winloss != 0:
+            item.ngr = item.winloss
+
+        month_key = day[:7]
+        running_monthly[month_key] = running_monthly.get(month_key, Decimal("0")) + item.winloss
+        item.monthly_accum_balance = running_monthly[month_key]
+        merged.append(item)
+    return merged
 
 
 def _resolve_time_range(
@@ -378,6 +654,53 @@ async def _fetch_metrics_hourly(
     return entries
 
 
+async def _fetch_metrics_daily_simulated(
+    session: AsyncSession,
+    start_utc: datetime,
+    end_utc: datetime,
+    currency: str | None = None,
+) -> list[dict]:
+    snapshots = await _fetch_operation_stats_daily(session, start_utc, end_utc, currency=currency)
+    entries: list[dict] = []
+    for snapshot in snapshots:
+        day_start = datetime.strptime(snapshot.day, "%Y-%m-%d").replace(tzinfo=MANILA_TZ)
+        entries.append({
+            "date_time": day_start,
+            "ggr": snapshot.winloss,
+            "register_count": snapshot.register,
+            "active_count": snapshot.active,
+            "online_count": snapshot.online,
+            "deposit_amount": snapshot.deposit,
+            "deposit_count": snapshot.deposit_count,
+            "withdrawal_amount": snapshot.withdraw,
+            "withdrawal_count": snapshot.withdrawal_count,
+            "bonus_amount": snapshot.bonus,
+            "bonus_count": snapshot.bonus_count,
+            "bonus_deposit_amount": Decimal("0"),
+            "ngr": snapshot.ngr,
+            "total_stake_amount": snapshot.turnover,
+            "total_payout_amount": snapshot.payout,
+            "total_bet_count": snapshot.bet_count,
+            "_monthly_accum_balance": snapshot.monthly_accum_balance,
+        })
+    return entries
+
+
+async def _fetch_monthly_accum_balance_total(
+    session: AsyncSession,
+    day: str,
+    currency: str | None = None,
+) -> Decimal:
+    start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=MANILA_TZ).astimezone(timezone.utc)
+    end = (datetime.strptime(day, "%Y-%m-%d") + timedelta(days=1)).replace(
+        tzinfo=MANILA_TZ,
+    ).astimezone(timezone.utc)
+    snapshots = await _fetch_operation_stats_daily(session, start, end, currency=currency)
+    if not snapshots:
+        return Decimal("0")
+    return snapshots[-1].monthly_accum_balance
+
+
 def _require_hourly_metrics_range(time_range: TimeRangePreset) -> None:
     if time_range not in (
         TimeRangePreset.HOUR_1,
@@ -399,7 +722,7 @@ async def get_metrics_history(
     session: Annotated[AsyncSession, Depends(get_async_session)],
     time_range: TimeRangePreset = Query(
         DEFAULT_ANALYTICS_TIME_RANGE,
-        description="Use 1hr, 3hr, or today only",
+        description="Predefined time range (1hr, 3hr, today, yesterday, this_week, last_week, this_month, last_month, custom)",
     ),
     date_from: datetime | None = Query(None, description="Custom range start"),
     date_to: datetime | None = Query(None, description="Custom range end"),
@@ -409,10 +732,10 @@ async def get_metrics_history(
     ),
     user_type: Literal["normal", "streaming", "all"] = Query(
         "all",
-        description="Ignored for hourly metrics (all user types)",
+        description="User type filter (upstream operation stats simulation only)",
     ),
+    currency: str | None = Query(None, min_length=1, max_length=10),
 ):
-    _require_hourly_metrics_range(time_range)
     start_utc, end_utc = _resolve_time_range(time_range, date_from, date_to)
 
     is_static = time_range in (
@@ -438,17 +761,51 @@ async def get_metrics_history(
         _log.debug("metrics_history cache hit", key=cache_key)
         return MetricsHistoryResponse.model_validate(cached)
 
-    entries = await _fetch_metrics_hourly(session, start_utc, end_utc)
-    data_source = "computed_hr_values"
+    use_hourly = time_range in (
+        TimeRangePreset.HOUR_1,
+        TimeRangePreset.HOUR_3,
+        TimeRangePreset.TODAY,
+    )
+    if use_hourly:
+        entries = await _fetch_metrics_hourly(session, start_utc, end_utc)
+        data_source = "computed_hr_values"
+    else:
+        entries = await _fetch_metrics_daily_simulated(
+            session,
+            start_utc,
+            end_utc,
+            currency=currency,
+        )
+        data_source = "computed_daily_values"
 
-    running_daily_snapshots = False
+    running_daily_snapshots = (
+        not use_hourly
+        and bool(entries)
+        and entries[0].get("_running_snapshot") is not None
+    )
 
     period_metadata = _entries_to_metadata(entries)
+    bonus_sum_period = period_metadata["bonus_amount"]
+    last_day_str = entries[-1]["date_time"].strftime("%Y-%m-%d") if entries else None
+    month_preset = (
+        not use_hourly
+        and time_range in (TimeRangePreset.THIS_MONTH, TimeRangePreset.LAST_MONTH)
+        and bool(entries)
+        and last_day_str is not None
+    )
 
     if value_type == "running" and running_daily_snapshots:
         for e in entries:
             e.update(e.pop("_running_snapshot"))
         period_metadata = _snapshot_entry_to_metadata(entries[-1])
+
+    if month_preset and last_day_str:
+        period_metadata["ggr"] = await _fetch_monthly_accum_balance_total(
+            session,
+            last_day_str,
+            currency=currency,
+        )
+        period_metadata["ngr"] = period_metadata["ggr"] - bonus_sum_period
 
     if value_type == "running" and not running_daily_snapshots:
         entries = _apply_running(entries)
@@ -518,16 +875,16 @@ async def get_radar_chart(
     session: Annotated[AsyncSession, Depends(get_async_session)],
     time_range: TimeRangePreset = Query(
         DEFAULT_ANALYTICS_TIME_RANGE,
-        description="Use 1hr, 3hr, or today only",
+        description="Predefined time range (1hr, 3hr, today, yesterday, this_week, last_week, this_month, last_month, custom)",
     ),
     date_from: datetime | None = Query(None),
     date_to: datetime | None = Query(None),
     user_type: Literal["normal", "streaming", "all"] = Query(
         "all",
-        description="Ignored for hourly radar",
+        description="User type filter (upstream operation stats simulation only)",
     ),
+    currency: str | None = Query(None, min_length=1, max_length=10),
 ):
-    _require_hourly_metrics_range(time_range)
     start_utc, end_utc = _resolve_time_range(time_range, date_from, date_to)
 
     is_static = time_range in (
@@ -552,7 +909,20 @@ async def get_radar_chart(
     if cached is not None and isinstance(cached, dict):
         return RadarChartResponse.model_validate(cached)
 
-    entries = await _fetch_metrics_hourly(session, start_utc, end_utc)
+    use_hourly = time_range in (
+        TimeRangePreset.HOUR_1,
+        TimeRangePreset.HOUR_3,
+        TimeRangePreset.TODAY,
+    )
+    if use_hourly:
+        entries = await _fetch_metrics_hourly(session, start_utc, end_utc)
+    else:
+        entries = await _fetch_metrics_daily_simulated(
+            session,
+            start_utc,
+            end_utc,
+            currency=currency,
+        )
     metadata = _entries_to_metadata(entries)
 
     generated_at = datetime.now(timezone.utc)
@@ -599,6 +969,292 @@ async def get_radar_chart(
     return response
 
 
+def _empty_financial_section() -> FinancialStatementSection:
+    return FinancialStatementSection(
+        total_amount=Decimal("0"),
+        count=0,
+        players_count=0,
+        average_amount=Decimal("0"),
+        avg_processing_time_seconds=0.0,
+        max_processing_time_seconds=0.0,
+    )
+
+
+async def _fetch_processing_times(
+    session: AsyncSession,
+    model: type,
+    start_utc: datetime,
+    end_utc: datetime,
+) -> tuple[float, float]:
+    epoch_expr = func.extract("epoch", model.transaction_at - model.source_created_at)
+    processing_case = case(
+        (
+            and_(
+                model.transaction_at.isnot(None),
+                model.source_created_at.isnot(None),
+            ),
+            epoch_expr,
+        ),
+        else_=None,
+    )
+    stmt = select(
+        func.avg(processing_case).label("avg_sec"),
+        func.max(processing_case).label("max_sec"),
+    ).where(
+        model.source_created_at >= start_utc,
+        model.source_created_at < end_utc,
+        model.source_created_at.isnot(None),
+        model.order_stats == "success",
+    )
+    row = (await session.execute(stmt)).one()
+    return float(row.avg_sec or 0), float(row.max_sec or 0)
+
+
+async def _fetch_financial_section(
+    session: AsyncSession,
+    model: type,
+    start_utc: datetime,
+    end_utc: datetime,
+    player_col,
+) -> FinancialStatementSection:
+    epoch_expr = func.extract("epoch", model.transaction_at - model.source_created_at)
+    processing_case = case(
+        (
+            and_(
+                model.transaction_at.isnot(None),
+                model.source_created_at.isnot(None),
+            ),
+            epoch_expr,
+        ),
+        else_=None,
+    )
+    stmt = (
+        select(
+            func.coalesce(func.sum(model.amount), 0).label("total_amount"),
+            func.count().label("count"),
+            func.count(func.distinct(player_col)).label("players_count"),
+            func.avg(processing_case).label("avg_processing"),
+            func.max(processing_case).label("max_processing"),
+        )
+        .where(
+            model.source_created_at >= start_utc,
+            model.source_created_at < end_utc,
+            model.source_created_at.isnot(None),
+            model.order_stats == "success",
+        )
+    )
+    row = (await session.execute(stmt)).one()
+    count = int(row.count or 0)
+    total_amount = _to_decimal(row.total_amount)
+    return FinancialStatementSection(
+        total_amount=total_amount,
+        count=count,
+        players_count=int(row.players_count or 0),
+        average_amount=total_amount / count if count > 0 else Decimal("0"),
+        avg_processing_time_seconds=float(row.avg_processing or 0),
+        max_processing_time_seconds=float(row.max_processing or 0),
+    )
+
+
+async def _fetch_financial_from_simulated_opstats(
+    session: AsyncSession,
+    start_utc: datetime,
+    end_utc: datetime,
+    currency: str | None = None,
+) -> tuple[FinancialStatementSection, FinancialStatementSection, FinancialStatementSection]:
+    snapshots = await _fetch_operation_stats_daily(session, start_utc, end_utc, currency=currency)
+    if not snapshots:
+        empty = _empty_financial_section()
+        return empty, empty, empty
+
+    deposit_amount = sum((s.deposit for s in snapshots), Decimal("0"))
+    deposit_count = sum((s.deposit_count for s in snapshots), 0)
+    deposit_players = sum((s.deposit_players for s in snapshots), 0)
+    withdrawal_amount = sum((s.withdraw for s in snapshots), Decimal("0"))
+    withdrawal_count = sum((s.withdrawal_count for s in snapshots), 0)
+    withdrawal_players = sum((s.withdrawal_players for s in snapshots), 0)
+    bonus_amount = sum((s.bonus for s in snapshots), Decimal("0"))
+    bonus_count = sum((s.bonus_count for s in snapshots), 0)
+
+    dep_proc = await _fetch_processing_times(session, DepositOrder, start_utc, end_utc)
+    wd_proc = await _fetch_processing_times(session, WithdrawOrder, start_utc, end_utc)
+    bonus_section_raw = await _fetch_financial_section(
+        session,
+        BonusOrder,
+        start_utc,
+        end_utc,
+        BonusOrder.player_account,
+    )
+
+    deposits = FinancialStatementSection(
+        total_amount=deposit_amount,
+        count=deposit_count,
+        players_count=deposit_players,
+        average_amount=deposit_amount / deposit_count if deposit_count > 0 else Decimal("0"),
+        avg_processing_time_seconds=dep_proc[0],
+        max_processing_time_seconds=dep_proc[1],
+    )
+    withdrawals = FinancialStatementSection(
+        total_amount=withdrawal_amount,
+        count=withdrawal_count,
+        players_count=withdrawal_players,
+        average_amount=withdrawal_amount / withdrawal_count if withdrawal_count > 0 else Decimal("0"),
+        avg_processing_time_seconds=wd_proc[0],
+        max_processing_time_seconds=wd_proc[1],
+    )
+    bonuses = FinancialStatementSection(
+        total_amount=bonus_amount,
+        count=bonus_count,
+        players_count=bonus_section_raw.players_count,
+        average_amount=bonus_amount / bonus_count if bonus_count > 0 else Decimal("0"),
+        avg_processing_time_seconds=bonus_section_raw.avg_processing_time_seconds,
+        max_processing_time_seconds=bonus_section_raw.max_processing_time_seconds,
+    )
+    return deposits, withdrawals, bonuses
+
+
+@router.get("/kpis", response_model=KPIsResponse)
+async def get_kpis(
+    _api_key: Annotated[str, Depends(verify_api_key)],
+    session: Annotated[AsyncSession, Depends(get_async_session)],
+    time_range: TimeRangePreset = Query(DEFAULT_ANALYTICS_TIME_RANGE),
+    date_from: datetime | None = Query(None),
+    date_to: datetime | None = Query(None),
+    user_type: Literal["normal", "streaming", "all"] | None = Query("all"),
+    currency: str | None = Query(None, min_length=1, max_length=10),
+):
+    start_utc, end_utc = _resolve_time_range(time_range, date_from, date_to)
+    snapshots = await _fetch_operation_stats_daily(
+        session,
+        start_utc,
+        end_utc,
+        currency=currency,
+    )
+    ggr = sum((s.winloss for s in snapshots), Decimal("0"))
+    deposit_total = sum((s.deposit for s in snapshots), Decimal("0"))
+    withdrawal_total = sum((s.withdraw for s in snapshots), Decimal("0"))
+    bonus_total = sum((s.bonus for s in snapshots), Decimal("0"))
+    active_players = sum((s.active for s in snapshots), 0)
+    new_players = sum((s.register for s in snapshots), 0)
+    valid_turnover = sum((s.turnover for s in snapshots), Decimal("0"))
+    payout_total = sum((s.payout for s in snapshots), Decimal("0"))
+    bet_count = sum((s.bet_count for s in snapshots), 0)
+    online_players = max((s.online for s in snapshots), default=0)
+    deposit_count = sum((s.deposit_count for s in snapshots), 0)
+    withdrawal_count = sum((s.withdrawal_count for s in snapshots), 0)
+
+    metrics = _row_to_kpi_metrics(
+        ggr=ggr,
+        deposit_total=deposit_total,
+        withdrawal_total=withdrawal_total,
+        bonus_total=bonus_total,
+        active_player_count=active_players,
+        new_player_count=new_players,
+        valid_turnover=valid_turnover,
+        payout_total=payout_total,
+        bet_count=bet_count,
+        online_player_count=online_players,
+        deposit_count=deposit_count,
+        withdrawal_count=withdrawal_count,
+    )
+    return KPIsResponse(
+        time_period=TimePeriod(
+            start=start_utc,
+            end=end_utc,
+            time_range=time_range.value,
+        ),
+        computed_at=datetime.now(timezone.utc),
+        metrics=metrics,
+    )
+
+
+@router.get("/funnel", response_model=FunnelResponse)
+async def get_funnel(
+    _api_key: Annotated[str, Depends(verify_api_key)],
+    session: Annotated[AsyncSession, Depends(get_async_session)],
+    time_range: TimeRangePreset = Query(DEFAULT_ANALYTICS_TIME_RANGE),
+    date_from: datetime | None = Query(None),
+    date_to: datetime | None = Query(None),
+    user_type: Literal["normal", "streaming", "all"] = Query("all"),
+    currency: str | None = Query(None, min_length=1, max_length=10),
+):
+    start_utc, end_utc = _resolve_time_range(time_range, date_from, date_to)
+    snapshots = await _fetch_operation_stats_daily(
+        session,
+        start_utc,
+        end_utc,
+        currency=currency,
+    )
+    if not snapshots:
+        return FunnelResponse(stages=[], date_from="", date_to="")
+
+    stages = [
+        FunnelStage(stage="Registered", count=sum((s.register for s in snapshots), 0)),
+        FunnelStage(stage="First Deposit", count=sum((s.first_deposit_users for s in snapshots), 0)),
+        FunnelStage(stage="Active", count=sum((s.active for s in snapshots), 0)),
+        FunnelStage(stage="Withdrawal", count=sum((s.withdrawal_players for s in snapshots), 0)),
+        FunnelStage(stage="Repeat Deposit", count=sum((s.repeat_deposit_users for s in snapshots), 0)),
+    ]
+    return FunnelResponse(
+        stages=stages,
+        date_from=snapshots[0].day,
+        date_to=snapshots[-1].day,
+    )
+
+
+@router.get(
+    "/financial-statements/summary",
+    response_model=FinancialStatementResponse,
+)
+async def get_financial_statements_summary(
+    _api_key: Annotated[str, Depends(verify_api_key)],
+    session: Annotated[AsyncSession, Depends(get_async_session)],
+    time_range: TimeRangePreset = Query(DEFAULT_ANALYTICS_TIME_RANGE),
+    date_from: datetime | None = Query(None),
+    date_to: datetime | None = Query(None),
+    transaction_types: list[str] | None = Query(default=None),
+    currency: str | None = Query(None, min_length=1, max_length=10),
+):
+    start_utc, end_utc = _resolve_time_range(time_range, date_from, date_to)
+    valid_types = {"deposit", "withdrawal", "bonus", "adjustment"}
+    if transaction_types:
+        types_set = set()
+        for t in transaction_types:
+            for part in (t or "").lower().split(","):
+                if part.strip() in valid_types:
+                    types_set.add(part.strip())
+        types_set = types_set & valid_types
+    else:
+        types_set = valid_types
+    if not types_set:
+        types_set = valid_types
+
+    op_dep, op_wd, op_bonus = await _fetch_financial_from_simulated_opstats(
+        session,
+        start_utc,
+        end_utc,
+        currency=currency,
+    )
+    deposits = op_dep if "deposit" in types_set else None
+    withdrawals = op_wd if "withdrawal" in types_set else None
+    bonuses = op_bonus if "bonus" in types_set else None
+    adjustments = _empty_financial_section() if "adjustment" in types_set else None
+
+    start_manila = start_utc.astimezone(MANILA_TZ)
+    end_manila = end_utc.astimezone(MANILA_TZ)
+    return FinancialStatementResponse(
+        time_filter=time_range.value,
+        time_range_start=start_manila,
+        time_range_end=end_manila,
+        timezone="PHT",
+        deposits=deposits,
+        withdrawals=withdrawals,
+        bonuses=bonuses,
+        adjustments=adjustments,
+        generated_at=datetime.now(timezone.utc),
+    )
+
+
 @router.get("/time-series", response_model=TimeSeriesResponse)
 async def get_time_series(
     _api_key: Annotated[str, Depends(verify_api_key)],
@@ -608,24 +1264,54 @@ async def get_time_series(
         "deposits-withdrawals",
         "players",
         "by-channel",
-    ] = Query(..., description="Only by-channel is supported without operation_stats"),
+    ] = Query(..., description="Time-series metric type"),
     time_range: TimeRangePreset = Query(DEFAULT_ANALYTICS_TIME_RANGE),
     date_from: datetime | None = Query(None),
     date_to: datetime | None = Query(None),
     user_type: Literal["normal", "streaming", "all"] = Query("all"),
+    currency: str | None = Query(None, min_length=1, max_length=10),
 ):
-    if metric != "by-channel":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"Metric {metric!r} requires operation_stats. "
-                "Only metric=by-channel is supported in this deployment."
-            ),
-        )
     start_utc, end_utc = _resolve_time_range(time_range, date_from, date_to)
     dates = manila_days_in_half_open_utc_range(start_utc, end_utc)
     if not dates:
         return TimeSeriesResponse(metric=metric, data=[])
+
+    if metric in {"registrations-ftd", "deposits-withdrawals", "players"}:
+        snapshots = await _fetch_operation_stats_daily(
+            session,
+            start_utc,
+            end_utc,
+            currency=currency,
+        )
+        by_day = {s.day: s for s in snapshots}
+        if metric == "registrations-ftd":
+            data = [
+                TimeSeriesDataPoint(
+                    day=d,
+                    registrations=_to_int(by_day.get(d).register if d in by_day else 0),
+                    first_time_deposits=_to_int(by_day.get(d).first_deposit_users if d in by_day else 0),
+                )
+                for d in dates
+            ]
+        elif metric == "deposits-withdrawals":
+            data = [
+                TimeSeriesDataPoint(
+                    day=d,
+                    deposit_amount=float(by_day.get(d).deposit if d in by_day else Decimal("0")),
+                    withdrawal_amount=float(by_day.get(d).withdraw if d in by_day else Decimal("0")),
+                )
+                for d in dates
+            ]
+        else:
+            data = [
+                TimeSeriesDataPoint(
+                    day=d,
+                    active_players=_to_int(by_day.get(d).active if d in by_day else 0),
+                    online_players=_to_int(by_day.get(d).online if d in by_day else 0),
+                )
+                for d in dates
+            ]
+        return TimeSeriesResponse(metric=metric, data=data)
 
     def _map_channel(raw: str | None) -> str:
         if not raw:
