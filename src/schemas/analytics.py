@@ -103,6 +103,43 @@ class TimeSeriesResponse(BaseModel):
     data: list[TimeSeriesDataPoint] = Field(..., description="Daily data points")
 
 
+class FunnelStage(BaseModel):
+    """Single funnel stage with count."""
+
+    stage: str = Field(..., description="Stage name")
+    count: int = Field(..., description="Player count at this stage")
+
+
+class FunnelResponse(BaseModel):
+    """Response for GET /analytics/funnel."""
+
+    stages: list[FunnelStage] = Field(..., description="Funnel stages in order")
+    date_from: str = Field(..., description="Range start YYYY-MM-DD")
+    date_to: str = Field(..., description="Range end YYYY-MM-DD")
+
+
+class KPIMetric(BaseModel):
+    """Single KPI metric with value, label, and format."""
+
+    value: float | int | Decimal = Field(..., description="Metric value")
+    label: str = Field(..., description="Display label")
+    format: str = Field(
+        default="number",
+        description="Format: number or currency",
+    )
+
+
+class KPIsResponse(BaseModel):
+    """Response for GET /analytics/kpis."""
+
+    time_period: TimePeriod = Field(..., description="Time period information")
+    computed_at: datetime = Field(..., description="When snapshot was computed")
+    metrics: dict[str, KPIMetric] = Field(
+        ...,
+        description="KPI metrics keyed by metric name",
+    )
+
+
 class ChannelBreakdown(BaseModel):
     """Single channel with amount and percentage."""
 
@@ -419,6 +456,49 @@ class MetricsHistoryResponse(BaseModel):
     metadata: MetricsHistoryMetadata = Field(
         ...,
         description="Period totals",
+    )
+    generated_at: datetime = Field(..., description="When response was generated")
+
+
+class FinancialStatementSection(BaseModel):
+    """Single section (deposits, withdrawals, bonuses, adjustments) with 6 KPIs."""
+
+    total_amount: Decimal = Field(..., description="Total amount")
+    count: int = Field(..., description="Transaction count")
+    players_count: int = Field(..., description="Unique players")
+    average_amount: Decimal = Field(..., description="Average amount per transaction")
+    avg_processing_time_seconds: float = Field(
+        ...,
+        description="Average processing time in seconds (0 if none)",
+    )
+    max_processing_time_seconds: float = Field(
+        ...,
+        description="Max processing time in seconds (0 if none)",
+    )
+
+
+class FinancialStatementResponse(BaseModel):
+    """Response for GET /analytics/financial-statements/summary."""
+
+    time_filter: str = Field(..., description="e.g. today, last_month")
+    time_range_start: datetime = Field(..., description="Range start")
+    time_range_end: datetime = Field(..., description="Range end")
+    timezone: str = Field(default="PHT", description="Timezone identifier")
+    deposits: FinancialStatementSection | None = Field(
+        default=None,
+        description="Deposits section (None if filtered out)",
+    )
+    withdrawals: FinancialStatementSection | None = Field(
+        default=None,
+        description="Withdrawals section (None if filtered out)",
+    )
+    bonuses: FinancialStatementSection | None = Field(
+        default=None,
+        description="Bonuses section (None if filtered out)",
+    )
+    adjustments: FinancialStatementSection | None = Field(
+        default=None,
+        description="Adjustments section (None if filtered out)",
     )
     generated_at: datetime = Field(..., description="When response was generated")
 

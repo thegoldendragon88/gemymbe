@@ -47,6 +47,18 @@ class Settings(BaseSettings):
     triton_timeout_seconds: float = Field(default=60.0)
     triton_max_retries: int = Field(default=3)
 
+    # Analytics upstream (operation_stats simulation source)
+    analytics_upstream_base_url: str = Field(
+        default="http://172.237.89.143:5000",
+        description="Upstream analytics host used to simulate operation_stats",
+    )
+    analytics_upstream_summary_path: str = Field(
+        default="/api/v1/daily-winloss/summary",
+        description="Path for upstream daily-winloss summary endpoint",
+    )
+    analytics_upstream_timeout_seconds: float = Field(default=30.0)
+    analytics_upstream_default_latest_only: bool = Field(default=True)
+
     # Outbound HTTP proxy (same pattern as golden-empire-be; for IP-whitelisted Triton)
     proxy_enabled: bool = Field(default=False)
     proxy_url: str = Field(default="")
