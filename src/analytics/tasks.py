@@ -292,10 +292,13 @@ def compute_metrics_hourly(
 
     try:
         result = _run_async(_do())
-        logger.info("compute_metrics_hourly completed", upserted=result.get("upserted", 0))
+        logger.info(
+            "compute_metrics_hourly completed upserted=%s",
+            result.get("upserted", 0),
+        )
         return result
     except Exception as e:
-        logger.error("compute_metrics_hourly failed", error=str(e))
+        logger.exception("compute_metrics_hourly failed: %s", e)
         raise
 
 
@@ -485,10 +488,13 @@ def compute_market_saturation_daily(
 
     try:
         result = _run_async(_do())
-        logger.info("compute_market_saturation_daily completed", result=result)
+        logger.info(
+            "compute_market_saturation_daily completed result=%s",
+            result,
+        )
         return result
     except Exception as e:
-        logger.error("compute_market_saturation_daily failed", error=str(e))
+        logger.exception("compute_market_saturation_daily failed: %s", e)
         raise
 
 
@@ -603,10 +609,13 @@ def compute_bet_log_5min_rollup(
     logger.info("Celery task: starting compute_bet_log_5min_rollup")
     try:
         result = _compute_bet_log_5min_rollup_sync(date_from=date_from, date_to=date_to)
-        logger.info("compute_bet_log_5min_rollup completed", result=result)
+        logger.info(
+            "compute_bet_log_5min_rollup completed result=%s",
+            result,
+        )
         return result
     except Exception as e:
-        logger.error("compute_bet_log_5min_rollup failed", error=str(e))
+        logger.exception("compute_bet_log_5min_rollup failed: %s", e)
         raise
 
 
@@ -757,8 +766,11 @@ def compute_top_snapshots(self: Any) -> dict[str, Any]:
 
     try:
         result = _run_async(_do())
-        logger.info("compute_top_snapshots completed", upserted=result.get("upserted", {}))
+        logger.info(
+            "compute_top_snapshots completed upserted=%s",
+            result.get("upserted", {}),
+        )
         return result
     except Exception as e:
-        logger.error("compute_top_snapshots failed", error=str(e))
+        logger.exception("compute_top_snapshots failed: %s", e)
         raise
